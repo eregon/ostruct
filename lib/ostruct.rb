@@ -106,8 +106,8 @@
 #
 # For all these reasons, consider not using OpenStruct at all.
 #
-class OpenStruct
-  VERSION = "0.5.5"
+class OpenStruct < Object # BasicObject
+  VERSION = "0.6.0"
 
   #
   # Creates a new OpenStruct object.  By default, the resulting OpenStruct
@@ -214,46 +214,6 @@ class OpenStruct
   #
   alias_method :marshal_load, :update_to_values! # :nodoc:
 
-  #
-  # Used internally to defined properties on the
-  # OpenStruct. It does this by using the metaprogramming function
-  # define_singleton_method for both the getter method and the setter method.
-  #
-  def new_ostruct_member!(name) # :nodoc:
-    unless @table.key?(name) || is_method_protected!(name)
-      if defined?(::Ractor)
-        getter_proc = nil.instance_eval{ Proc.new { @table[name] } }
-        setter_proc = nil.instance_eval{ Proc.new {|x| @table[name] = x} }
-        ::Ractor.make_shareable(getter_proc)
-        ::Ractor.make_shareable(setter_proc)
-      else
-        getter_proc = Proc.new { @table[name] }
-        setter_proc = Proc.new {|x| @table[name] = x}
-      end
-      define_singleton_method!(name, &getter_proc)
-      define_singleton_method!("#{name}=", &setter_proc)
-    end
-  end
-  private :new_ostruct_member!
-
-  private def is_method_protected!(name) # :nodoc:
-    if !respond_to?(name, true)
-      false
-    elsif name.match?(/!$/)
-      true
-    else
-      owner = method!(name).owner
-      if owner.class == ::Class
-        owner < ::OpenStruct
-      else
-        self.class!.ancestors.any? do |mod|
-          return false if mod == ::OpenStruct
-          mod == owner
-        end
-      end
-    end
-  end
-
   def freeze
     @table.freeze
     super
@@ -261,20 +221,27 @@ class OpenStruct
 
   private def method_missing(mid, *args) # :nodoc:
     len = args.length
-    if mname = mid[/.*(?==\z)/m]
+    if mid.end_with?('=')
+      mname = mid[0...-1].to_sym
       if len != 1
-        raise! ArgumentError, "wrong number of arguments (given #{len}, expected 1)", caller(1)
+        Kernel.raise ArgumentError, "wrong number of arguments (given #{len}, expected 1)", Kernel.caller(1)
       end
       set_ostruct_member_value!(mname, args[0])
     elsif len == 0
       @table[mid]
     else
-      begin
-        super
-      rescue NoMethodError => err
-        err.backtrace.shift
-        raise!
-      end
+      super
+    end
+  end
+
+  private def respond_to_missing?(mid, include_private)
+    return false unless defined?(@table)
+
+    if mid.end_with?('=')
+      attribute = mid[0...-1].to_sym
+      @table.key?(attribute)
+    else
+      @table.key?(mid)
     end
   end
 
@@ -305,7 +272,6 @@ class OpenStruct
   #
   def []=(name, value)
     name = name.to_sym
-    new_ostruct_member!(name)
     @table[name] = value
   end
   alias_method :set_ostruct_member_value!, :[]=
@@ -329,7 +295,7 @@ class OpenStruct
     begin
       name = name.to_sym
     rescue NoMethodError
-      raise! TypeError, "#{name} is not a symbol nor a string"
+      Kernel.raise TypeError, "#{name} is not a symbol nor a string"
     end
     @table.dig(name, *names)
   end
@@ -358,23 +324,17 @@ class OpenStruct
   #
   def delete_field(name, &block)
     sym = name.to_sym
-    begin
-      singleton_class.remove_method(sym, "#{sym}=")
-    rescue NameError
-    end
     @table.delete(sym) do
       return yield if block
-      raise! NameError.new("no field `#{sym}' in #{self}", sym)
+      Kernel.raise NameError.new("no field `#{sym}' in #{self}", sym)
     end
   end
-
-  InspectKey = :__inspect_key__ # :nodoc:
 
   #
   # Returns a string containing a detailed summary of the keys and values.
   #
   def inspect
-    ids = (Thread.current[InspectKey] ||= [])
+    ids = (Thread.current[:__inspect_key__] ||= [])
     if ids.include?(object_id)
       detail = ' ...'
     else
@@ -446,6 +406,7 @@ class OpenStruct
   #
   def init_with(coder) # :nodoc:
     h = coder.map
+    h.delete('legacy_support!')
     if h.size == 1 # support for legacy format
       key, val = h.first
       if key == 'table'
@@ -456,22 +417,9 @@ class OpenStruct
   end
 
   # Make all public methods (builtin or our own) accessible with <code>!</code>:
-  give_access = instance_methods
-  # See https://github.com/ruby/ostruct/issues/30
-  give_access -= %i[instance_exec instance_eval eval] if RUBY_ENGINE == 'jruby'
+  give_access = Kernel.instance_methods
   give_access.each do |method|
     next if method.match(/\W$/)
-
-    new_name = "#{method}!"
-    alias_method new_name, method
-  end
-  # Other builtin private methods we use:
-  alias_method :raise!, :raise
-  private :raise!
-
-  # See https://github.com/ruby/ostruct/issues/40
-  if RUBY_ENGINE != 'jruby'
-    alias_method :block_given!, :block_given?
-    private :block_given!
+    define_method(:"#{method}!", Kernel.instance_method(method))
   end
 end
